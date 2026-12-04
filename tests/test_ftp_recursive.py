@@ -16,21 +16,6 @@ def ftp_module():
     return module
 
 
-def make_ftp_instance(ftp_module, conn, max_recurse_depth=50):
-    instance = SimpleNamespace(
-        host="127.0.0.1",
-        port=21,
-        args=SimpleNamespace(max_recurse_depth=max_recurse_depth),
-        logger=MagicMock(),
-        conn=conn,
-    )
-    # These methods call other self.<method>() methods on the real ftp class; bind the
-    # real implementations onto our SimpleNamespace stand-in so those cross-calls resolve
-    for name in ("list_entries", "walk_remote_tree", "get_file", "recursive_get_directory", "recursive_list_directory"):
-        setattr(instance, name, MethodType(getattr(ftp_module.ftp, name), instance))
-    return instance
-
-
 # --- parse_list_line ---------------------------------------------------
 
 
@@ -41,7 +26,8 @@ def make_ftp_instance(ftp_module, conn, max_recurse_depth=50):
         ("-rw-r--r--    1 user     group        1234 Jan 01 00:00 file.txt", ("file.txt", False)),
         ("-rw-r--r--    1 user     group        1234 Jan 01 00:00 file with spaces.txt", ("file with spaces.txt", False)),
         # LIST can't tell us whether a symlink's target is a file or directory, so we treat
-        # it as a directory candidate - walk_remote_tree resolves this by trying to cwd into it
+        # it as a directory candidate - listing/downloading it resolves this by trying to
+        # descend into it
         ("lrwxrwxrwx    1 user     group          10 Jan 01 00:00 link -> /etc", ("link", True)),
         ("lrwxrwxrwx    1 user     group          10 Jan 01 00:00 dirlink -> loop", ("dirlink", True)),
         ("12-02-26  08:40AM       <DIR>          subdir", ("subdir", True)),
@@ -54,276 +40,227 @@ def test_parse_list_line(ftp_module, line, expected):
     assert ftp_module.parse_list_line(line) == expected
 
 
-# --- is_safe_entry_name --------------------------------------------------
+# --- a fake, explicit-path-addressed FTP filesystem -----------------------
 
 
-@pytest.mark.parametrize(
-    ("name", "expected"),
-    [
-        ("file.txt", True),
-        ("sub dir", True),
-        (".hidden", True),
-        (".", False),
-        ("..", False),
-        ("", False),
-        ("../../etc/passwd", False),
-        ("a/b", False),
-        ("a\\b", False),
-        ("evil\x00name", False),
-    ],
-)
-def test_is_safe_entry_name(ftp_module, name, expected):
-    assert ftp_module.is_safe_entry_name(name) is expected
+class FakeFtpFS:
+    """A minimal fake FTP filesystem addressed by explicit remote paths (no cwd)."""
+
+    def __init__(self, tree):
+        # tree: {"/remote": [("sub", True), ("file.txt", False)], "/remote/sub": [...], ...}
+        self.tree = tree
+
+    def entries_for(self, path):
+        return self.tree.get(path.rstrip("/") or "/", [])
+
+
+def make_fs_instance(ftp_module, tree, mlsd_supported=False, max_recurse_depth=50, recursive=True, ignore_empty_folders=False):
+    fs = FakeFtpFS(tree)
+    conn = MagicMock()
+    conn.encoding = "utf-8"
+
+    if mlsd_supported:
+        def mlsd(path):
+            return iter([(name, {"type": "dir" if is_dir else "file"}) for name, is_dir in fs.entries_for(path)])
+        conn.mlsd.side_effect = mlsd
+    else:
+        def mlsd(*_args, **_kwargs):
+            raise ftp_module.error_perm("502 MLSD not understood")
+        conn.mlsd.side_effect = mlsd
+
+        def retrlines(cmd, callback):
+            path = cmd.split(" ", 1)[1]
+            for name, is_dir in fs.entries_for(path):
+                kind = "d" if is_dir else "-"
+                callback(f"{kind}rwxr-xr-x 2 u g 4096 Jan 01 00:00 {name}")
+        conn.retrlines.side_effect = retrlines
+
+    def retrbinary(cmd, writer):
+        writer(f"contents of {cmd}".encode())
+    conn.retrbinary.side_effect = retrbinary
+
+    instance = SimpleNamespace(
+        host="127.0.0.1",
+        port=21,
+        args=SimpleNamespace(max_recurse_depth=max_recurse_depth, recursive=recursive, ignore_empty_folders=ignore_empty_folders),
+        logger=MagicMock(),
+        conn=conn,
+    )
+    # These methods call other self.<method>() methods on the real ftp class; bind the
+    # real implementations onto our SimpleNamespace stand-in so those cross-calls resolve
+    for name in ("list_entries", "list_tree", "download_folder", "get_folder", "get_file"):
+        setattr(instance, name, MethodType(getattr(ftp_module.ftp, name), instance))
+    return instance
 
 
 # --- list_entries ---------------------------------------------------------
 
 
 def test_list_entries_uses_mlsd_when_available(ftp_module):
-    conn = MagicMock()
-    conn.mlsd.return_value = [
+    tree = {"/": [(".", True), ("..", True), ("sub", True), ("file.txt", False)]}
+    instance = make_fs_instance(ftp_module, tree, mlsd_supported=True)
+    instance.conn.mlsd.side_effect = lambda path: iter([
         (".", {"type": "cdir"}),
         ("..", {"type": "pdir"}),
         ("sub", {"type": "dir"}),
         ("file.txt", {"type": "file"}),
-    ]
-    instance = make_ftp_instance(ftp_module, conn)
+    ])
 
-    entries = ftp_module.ftp.list_entries(instance)
+    entries = instance.list_entries("/")
 
     assert entries == [("sub", True), ("file.txt", False)]
-    conn.retrlines.assert_not_called()
+    instance.conn.retrlines.assert_not_called()
 
 
 def test_list_entries_falls_back_to_list_when_mlsd_unsupported(ftp_module):
-    conn = MagicMock()
-    conn.mlsd.side_effect = ftp_module.error_perm("502 MLSD not understood")
+    tree = {"/": [("sub", True), ("file.txt", False)]}
+    instance = make_fs_instance(ftp_module, tree, mlsd_supported=False)
 
-    def fake_retrlines(cmd, callback):
-        for line in [
-            "drwxr-xr-x 2 u g 4096 Jan 01 00:00 sub",
-            "-rw-r--r-- 1 u g 1234 Jan 01 00:00 file.txt",
-            "total 8",
-        ]:
-            callback(line)
-
-    conn.retrlines.side_effect = fake_retrlines
-    instance = make_ftp_instance(ftp_module, conn)
-
-    entries = ftp_module.ftp.list_entries(instance)
+    entries = instance.list_entries("/")
 
     assert entries == [("sub", True), ("file.txt", False)]
 
 
-# --- walk_remote_tree ------------------------------------------------------
+# --- list_tree --------------------------------------------------------------
 
 
-class FakeFtpTree:
-    """A minimal fake FTP connection that simulates a directory tree for walk_remote_tree.
-
-    `aliases` maps a literal cwd-concatenated path to the canonical path the server
-    reports via pwd() after entering it - used to simulate a symlink pointing back at an
-    already-visited directory (the literal path differs, but the canonical one doesn't).
-    """
-
-    def __init__(self, tree, root="/", aliases=None):
-        # tree: {"/": [("sub", True), ("file.txt", False)], "/sub": [...], ...}
-        self.tree = tree
-        self.aliases = aliases or {}
-        self.cwd_path = root
-
-    def list_entries_for(self, path):
-        return self.tree.get(path, [])
-
-    def pwd(self):
-        return self.cwd_path
-
-    def cwd(self, target):
-        if target == "..":
-            self.cwd_path = self.cwd_path.rsplit("/", 1)[0] or "/"
-            return
-        if target.startswith("/"):
-            new_path = target.rstrip("/") or "/"
-        else:
-            new_path = (self.cwd_path.rstrip("/") + "/" + target) if self.cwd_path != "/" else "/" + target
-        new_path = self.aliases.get(new_path, new_path)
-        if new_path not in self.tree:
-            raise RuntimeError(f"550 No such directory: {new_path}")
-        self.cwd_path = new_path
-
-
-def make_tree_instance(ftp_module, tree, root="/", max_recurse_depth=50, aliases=None):
-    fake = FakeFtpTree(tree, root, aliases=aliases)
-    conn = MagicMock()
-    conn.pwd.side_effect = fake.pwd
-    conn.cwd.side_effect = fake.cwd
-
-    def mlsd(*_args, **_kwargs):
-        raise ftp_module.error_perm("502 MLSD not understood")
-
-    conn.mlsd.side_effect = mlsd
-
-    def retrlines(_cmd, callback):
-        for name, is_dir in fake.list_entries_for(fake.cwd_path):
-            kind = "d" if is_dir else "-"
-            callback(f"{kind}rwxr-xr-x 2 u g 4096 Jan 01 00:00 {name}")
-
-    conn.retrlines.side_effect = retrlines
-    return make_ftp_instance(ftp_module, conn, max_recurse_depth=max_recurse_depth)
-
-
-def test_walk_remote_tree_basic(ftp_module):
+def test_list_tree_basic(ftp_module):
     tree = {
-        "/": [("sub", True), ("top.txt", False)],
-        "/sub": [("nested.txt", False)],
+        "/remote": [("sub", True), ("top.txt", False)],
+        "/remote/sub": [("nested.txt", False)],
     }
-    instance = make_tree_instance(ftp_module, tree)
+    instance = make_fs_instance(ftp_module, tree)
 
-    results = list(ftp_module.ftp.walk_remote_tree(instance))
+    lines = instance.list_tree("/remote")
 
-    assert results == [
-        (("sub",), True),
-        (("sub", "nested.txt"), False),
-        (("top.txt",), False),
-    ]
-    # cwd must be restored to where the walk started
-    assert instance.conn.pwd() == "/"
+    assert lines == ["sub/", "sub/nested.txt", "top.txt"]
+    instance.conn.cwd.assert_not_called()
 
 
-def test_walk_remote_tree_rejects_path_traversal_names(ftp_module):
-    tree = {
-        "/": [("..", True), ("../evil", False), ("ok.txt", False)],
-    }
-    instance = make_tree_instance(ftp_module, tree)
+def test_list_tree_respects_max_depth(ftp_module):
+    tree = {"/r": [("a", True)], "/r/a": [("b", True)], "/r/a/b": [("c.txt", False)]}
+    instance = make_fs_instance(ftp_module, tree, max_recurse_depth=1)
 
-    results = list(ftp_module.ftp.walk_remote_tree(instance))
+    lines = instance.list_tree("/r")
 
-    assert results == [(("ok.txt",), False)]
-
-
-def test_walk_remote_tree_breaks_symlink_cycle(ftp_module):
-    # "/loop/back/loop" is a symlink whose canonical target is "/loop" (already visited),
-    # simulating a symlink cycle back up the tree
-    tree = {
-        "/": [("loop", True)],
-        "/loop": [("back", True)],
-        "/loop/back": [("loop", True)],
-    }
-    instance = make_tree_instance(ftp_module, tree, aliases={"/loop/back/loop": "/loop"})
-
-    results = list(ftp_module.ftp.walk_remote_tree(instance))
-
-    # The walk must terminate, having entered the symlink once but not re-descended into it
-    names = [r[0] for r in results]
-    assert names.count(("loop", "back", "loop")) == 1
-    assert names.count(("loop", "back", "loop", "back")) == 0
-    assert instance.conn.pwd() == "/"
+    assert "a/" in lines
+    assert "a/b/" in lines
+    assert "a/b/c.txt" not in lines
 
 
-def test_recursive_list_directory_breaks_loop_back_to_root(ftp_module):
-    # "loop" is a symlink whose canonical target is "/" itself (the directory the walk
-    # started in) - walk_remote_tree alone wouldn't catch this since it never adds its
-    # own starting directory to the visited-set; recursive_list_directory must seed it.
-    tree = {
-        "/": [("loop", True), ("top.txt", False)],
-    }
-    instance = make_tree_instance(ftp_module, tree, aliases={"/loop": "/"})
+def test_list_tree_one_bad_subdir_does_not_abort_siblings(ftp_module):
+    tree = {"/r": [("bad", True), ("good.txt", False)]}
+    instance = make_fs_instance(ftp_module, tree)
 
-    lines = instance.recursive_list_directory()
+    def mlsd(*_a, **_k):
+        raise ftp_module.error_perm("502 not understood")
+    instance.conn.mlsd.side_effect = mlsd
 
-    assert lines.count("loop/") == 1
-    assert "top.txt" in lines
-    # No infinite recursion: the only files found are the single top-level file
-    assert sum(1 for line in lines if not line.endswith("/")) == 1
-
-
-def test_walk_remote_tree_respects_max_depth(ftp_module):
-    tree = {"/": [("a", True)], "/a": [("b", True)], "/a/b": [("c", True)], "/a/b/c": [("d.txt", False)]}
-    instance = make_tree_instance(ftp_module, tree, max_recurse_depth=1)
-
-    results = list(ftp_module.ftp.walk_remote_tree(instance))
-    names = [r[0] for r in results]
-
-    assert ("a",) in names
-    assert ("a", "b") in names
-    # depth 2 (a/b/c) should not be descended into
-    assert ("a", "b", "c") not in names
-
-
-def test_walk_remote_tree_one_bad_subdir_does_not_abort_siblings(ftp_module):
-    conn = MagicMock()
-    conn.pwd.return_value = "/"
-
-    def cwd(target):
-        if target == "bad":
+    def retrlines(cmd, callback):
+        path = cmd.split(" ", 1)[1]
+        if path == "/r/bad":
             raise ftp_module.error_perm("550 Permission denied")
-
-    conn.cwd.side_effect = cwd
-
-    def mlsd(*_a, **_k):
-        raise ftp_module.error_perm("502 not understood")
-
-    conn.mlsd.side_effect = mlsd
-
-    def retrlines(_cmd, callback):
-        callback("drwxr-xr-x 2 u g 4096 Jan 01 00:00 bad")
-        callback("-rw-r--r-- 1 u g 4096 Jan 01 00:00 good.txt")
-
-    conn.retrlines.side_effect = retrlines
-    instance = make_ftp_instance(ftp_module, conn)
-
-    results = list(ftp_module.ftp.walk_remote_tree(instance))
-
-    assert (("good.txt",), False) in results
-    assert not any(r[0] == ("bad",) for r in results)
-
-
-# --- recursive_get_directory: path traversal / tree recreation ------------
-
-
-def test_recursive_get_directory_writes_within_destination_only(ftp_module, tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-
-    tree = {
-        "/loot": [("..", True), ("sub", True), ("top.txt", False)],
-        "/loot/sub": [("nested.txt", False)],
-    }
-    conn = MagicMock()
-    fake = FakeFtpTree(tree, root="/loot")
-    conn.pwd.side_effect = fake.pwd
-    conn.cwd.side_effect = fake.cwd
-    conn.encoding = "utf-8"
-
-    def mlsd(*_a, **_k):
-        raise ftp_module.error_perm("502 not understood")
-
-    conn.mlsd.side_effect = mlsd
-
-    def retrlines(_cmd, callback):
-        for name, is_dir in fake.list_entries_for(fake.cwd_path):
+        for name, is_dir in FakeFtpFS(tree).entries_for(path):
             kind = "d" if is_dir else "-"
             callback(f"{kind}rwxr-xr-x 2 u g 4096 Jan 01 00:00 {name}")
+    instance.conn.retrlines.side_effect = retrlines
 
-    conn.retrlines.side_effect = retrlines
+    lines = instance.list_tree("/r")
+
+    assert "good.txt" in lines
+    assert "bad/" in lines
+    assert not any(line.startswith("bad/") and line != "bad/" for line in lines)
+
+
+# --- download_folder: path traversal / tree recreation ---------------------
+
+
+def test_download_folder_recreates_tree(ftp_module, tmp_path):
+    tree = {
+        "/remote": [("sub", True), ("top.txt", False)],
+        "/remote/sub": [("nested.txt", False)],
+    }
+    instance = make_fs_instance(ftp_module, tree)
+    dest = tmp_path / "out"
+
+    instance.download_folder("/remote", str(dest))
+
+    assert (dest / "top.txt").is_file()
+    assert (dest / "sub" / "nested.txt").is_file()
+    instance.conn.cwd.assert_not_called()
+
+
+def test_download_folder_sanitizes_traversal_attempt_in_entry_name(ftp_module, tmp_path):
+    tree = {"/remote": [("..", True), ("../evil.txt", False), ("ok.txt", False)]}
+    instance = make_fs_instance(ftp_module, tree)
+    dest = tmp_path / "out"
+
+    instance.download_folder("/remote", str(dest))
+
+    assert (dest / "ok.txt").is_file()
+    # The malicious entries must never have been written anywhere outside dest
+    for p in tmp_path.rglob("*"):
+        assert str(p).startswith(str(dest)) or p == dest.parent
+    assert not (tmp_path / "evil.txt").exists()
+
+
+def test_download_folder_respects_recursive_false(ftp_module, tmp_path):
+    tree = {
+        "/remote": [("sub", True), ("top.txt", False)],
+        "/remote/sub": [("nested.txt", False)],
+    }
+    instance = make_fs_instance(ftp_module, tree, recursive=False)
+    dest = tmp_path / "out"
+
+    instance.download_folder("/remote", str(dest))
+
+    assert (dest / "top.txt").is_file()
+    assert not (dest / "sub").exists()
+
+
+def test_download_folder_ignore_empty_folders(ftp_module, tmp_path):
+    tree = {
+        "/remote": [("empty", True), ("top.txt", False)],
+        "/remote/empty": [],
+    }
+    instance = make_fs_instance(ftp_module, tree, ignore_empty_folders=True)
+    dest = tmp_path / "out"
+
+    instance.download_folder("/remote", str(dest))
+
+    assert (dest / "top.txt").is_file()
+    assert not (dest / "empty").exists()
+
+
+def test_download_folder_respects_max_depth(ftp_module, tmp_path):
+    tree = {"/r": [("a", True)], "/r/a": [("b", True)], "/r/a/b": [("c.txt", False)]}
+    instance = make_fs_instance(ftp_module, tree, max_recurse_depth=1)
+    dest = tmp_path / "out"
+
+    instance.download_folder("/r", str(dest))
+
+    assert (dest / "a").is_dir()
+    # depth 2 ("a/b") exceeds max_recurse_depth=1, so it's never descended into or created
+    assert not (dest / "a" / "b").exists()
+
+
+def test_download_folder_one_bad_file_does_not_abort_siblings(ftp_module, tmp_path):
+    tree = {"/remote": [("bad.txt", False), ("good.txt", False)]}
+    instance = make_fs_instance(ftp_module, tree)
 
     def retrbinary(cmd, writer):
-        writer(f"contents of {cmd}".encode())
+        if "bad.txt" in cmd:
+            raise ftp_module.error_perm("550 Permission denied")
+        writer(b"contents")
+    instance.conn.retrbinary.side_effect = retrbinary
+    dest = tmp_path / "out"
 
-    conn.retrbinary.side_effect = retrbinary
+    instance.download_folder("/remote", str(dest))
 
-    instance = make_ftp_instance(ftp_module, conn)
-
-    ftp_module.ftp.recursive_get_directory(instance, "/loot")
-
-    top_file = tmp_path / "loot" / "top.txt"
-    nested_file = tmp_path / "loot" / "sub" / "nested.txt"
-    assert top_file.is_file()
-    assert nested_file.is_file()
-    # The malicious ".." entry must never have been written anywhere outside tmp_path
-    escaped = tmp_path.parent / "top.txt"
-    assert not escaped.exists()
-    for p in tmp_path.rglob("*"):
-        assert str(p).startswith(str(tmp_path))
+    assert (dest / "good.txt").read_bytes() == b"contents"
+    # get_file() opens the destination before RETR, so a failed transfer leaves an empty
+    # file rather than aborting the whole folder download - the next sibling still runs
+    assert (dest / "bad.txt").read_bytes() == b""
 
 
 def test_get_file_dest_path_creates_parent_dirs(ftp_module, tmp_path, monkeypatch):
@@ -335,10 +272,11 @@ def test_get_file_dest_path_creates_parent_dirs(ftp_module, tmp_path, monkeypatc
         writer(b"hello")
 
     conn.retrbinary.side_effect = retrbinary
-    instance = make_ftp_instance(ftp_module, conn)
+    instance = SimpleNamespace(conn=conn, logger=MagicMock())
+    instance.get_file = MethodType(ftp_module.ftp.get_file, instance)
 
     dest = str(tmp_path / "a" / "b" / "file.txt")
-    result = ftp_module.ftp.get_file(instance, "file.txt", dest_path=dest)
+    result = instance.get_file("file.txt", dest_path=dest)
 
     assert result is True
     assert (tmp_path / "a" / "b" / "file.txt").read_bytes() == b"hello"

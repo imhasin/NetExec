@@ -1,9 +1,11 @@
 from io import BytesIO
 import os
+from pathlib import Path
 import re
 from nxc.config import process_secret
 from nxc.connection import connection
 from nxc.helpers.logger import highlight
+from nxc.helpers.path import sanitize_path_component
 from nxc.logger import NXCAdapter
 from ftplib import FTP, error_perm, error_temp
 
@@ -36,9 +38,9 @@ def parse_list_line(line):
         if entry_type == "l" and " -> " in name:
             # Symlinks are rendered as "name -> target"; we only want the link's own name.
             # LIST gives us no reliable way to tell whether the target is a directory, so
-            # treat it as a directory candidate: walk_remote_tree will try to cwd into it,
-            # which safely resolves the question (and a symlink to a file just fails to
-            # enter and is skipped, same as any other entry we can't descend into)
+            # treat it as a directory candidate: listing/downloading it will try to descend
+            # into it, which safely resolves the question (and a symlink to a file just
+            # fails to list and is skipped, same as any other entry we can't descend into)
             name = name.split(" -> ", 1)[0]
             return name, True
         return name, entry_type == "d"
@@ -48,21 +50,6 @@ def parse_list_line(line):
         return match.group("name"), match.group("size") == "<DIR>"
 
     return None
-
-
-def is_safe_entry_name(name):
-    """Reject a listing entry name that could escape the local destination directory.
-
-    Remote directory/file names are attacker-controlled input from the FTP server, so
-    every path component used to build a local filesystem path must be validated on
-    its own (never joined as a raw multi-segment path) before it touches the filesystem.
-    """
-    if not name or name in (".", ".."):
-        return False
-    # No path separators of either flavor, and no embedded NUL/CR/LF (the latter two
-    # would be rejected by ftplib before hitting the wire anyway, but we'd rather skip
-    # the entry cleanly than let that surface as an unhandled exception)
-    return not any(c in name for c in ("/", "\\", "\x00", "\r", "\n"))
 
 
 class ftp(connection):
@@ -152,23 +139,17 @@ class ftp(connection):
                 for file in files:
                     self.logger.highlight(file)
 
-        if self.args.ls_recurse:
-            target_dir = self.args.ls_recurse
-            if target_dir != ".":
-                try:
-                    self.conn.cwd(target_dir)
-                except error_perm as error_message:
-                    self.logger.fail(f"Failed to change directory. Response: ({error_message})")
-                    return False
+        if self.args.tree:
+            target_dir = self.args.tree
             self.logger.display(f"Recursive directory listing for {target_dir}")
-            for entry in self.recursive_list_directory():
+            for entry in self.list_tree(target_dir):
                 self.logger.highlight(entry)
 
         if self.args.get:
             self.get_file(f"{self.args.get}")
 
-        if self.args.get_recurse:
-            self.recursive_get_directory(self.args.get_recurse)
+        if self.args.get_folder:
+            self.get_folder()
 
         if self.args.put:
             self.put_file(self.args.put[0], self.args.put[1])
@@ -195,8 +176,8 @@ class ftp(connection):
             return False
         return files
 
-    def list_entries(self):
-        """List (name, is_dir) tuples for the current remote working directory.
+    def list_entries(self, path):
+        """List (name, is_dir) tuples for the given remote directory path.
 
         Prefers MLSD (RFC 3659), which gives a structured type=dir/file listing, and
         falls back to parsing LIST output (Unix and Windows/IIS formats) for servers
@@ -206,9 +187,9 @@ class ftp(connection):
         """
         entries = []
         try:
-            for name, facts in self.conn.mlsd():
+            for name, facts in self.conn.mlsd(path):
                 if len(entries) >= MAX_RECURSE_ENTRIES:
-                    self.logger.debug(f"MLSD listing exceeded {MAX_RECURSE_ENTRIES} entries, truncating")
+                    self.logger.debug(f"MLSD listing of {path} exceeded {MAX_RECURSE_ENTRIES} entries, truncating")
                     break
                 entry_type = facts.get("type", "")
                 if name in (".", "..") or entry_type in ("cdir", "pdir"):
@@ -217,7 +198,7 @@ class ftp(connection):
             return entries
         except Exception as e:
             # Any failure (unsupported command, malformed response, ...) falls back to LIST
-            self.logger.debug(f"MLSD unavailable ({e}), falling back to LIST")
+            self.logger.debug(f"MLSD unavailable for {path} ({e}), falling back to LIST")
 
         # retrlines has no early-abort hook, so once truncated we keep draining the data
         # connection (discarding lines) rather than buffering them, to stay bounded in
@@ -229,13 +210,13 @@ class ftp(connection):
                 lines.append(line)
 
         try:
-            self.conn.retrlines("LIST", callback=collect)
+            self.conn.retrlines(f"LIST {path}", callback=collect)
         except (error_perm, error_temp) as e:
-            self.logger.debug(f"LIST failed: {e}")
+            self.logger.debug(f"LIST failed for {path}: {e}")
             return []
 
         if len(lines) >= MAX_RECURSE_ENTRIES:
-            self.logger.debug(f"LIST listing exceeded {MAX_RECURSE_ENTRIES} entries, truncating")
+            self.logger.debug(f"LIST listing of {path} exceeded {MAX_RECURSE_ENTRIES} entries, truncating")
 
         for line in lines:
             parsed = parse_list_line(line)
@@ -248,170 +229,122 @@ class ftp(connection):
             entries.append((name, is_dir))
         return entries
 
-    def walk_remote_tree(self, rel_parts=(), depth=0, visited=None, entry_count=None):
-        """Recursively walk the remote directory tree starting at the current working directory.
+    def list_tree(self, remote_dir, rel_parts=(), depth=0, entry_count=None):
+        """Recursively list remote_dir (an explicit remote path), returning display lines.
 
-        Yields (rel_parts, is_dir) tuples, where rel_parts is a tuple of sanitized path
-        components relative to the directory the walk started in. The connection's cwd is
-        used to descend into subdirectories and is always restored before returning, so
-        callers get the connection back in the directory they handed it to this method in.
+        Every directory is addressed by its full remote path (built from remote_dir and the
+        raw entry names returned by the server) rather than by changing the connection's
+        working directory, so no cwd state is tracked or restored.
 
-        Guards against pathological/hostile trees:
-          - a visited-set of the server-reported canonical path of every directory entered,
-            so a symlink (or any other) loop can't cause infinite recursion
-          - a hard depth cap (self.args.max_recurse_depth, itself capped) as a second layer
-            of defense in case canonical paths don't line up the way we expect
-          - a hard cap on the total number of entries processed, to bound memory/time against
-            an extremely large or crafted listing
-        One subdirectory that can't be listed, entered, or restored from doesn't abort the
-        walk of its siblings - it's logged and skipped.
+        FTP's LIST/MLSD responses give no reliable, cross-server way to detect a symlink
+        loop, so the real guard against a pathological/hostile tree is a hard depth cap
+        (self.args.max_recurse_depth, itself capped) plus a hard cap on the total number of
+        entries processed. One subdirectory that can't be listed doesn't abort its siblings.
         """
-        if visited is None:
-            visited = set()
         if entry_count is None:
             entry_count = [0]
 
         max_depth = min(getattr(self.args, "max_recurse_depth", 50) or 50, MAX_RECURSE_DEPTH_CEILING)
         if depth > max_depth:
-            self.logger.debug(f"Max recursion depth ({max_depth}) reached at /{'/'.join(rel_parts)}, not descending further")
+            self.logger.debug(f"Max recursion depth ({max_depth}) reached under {remote_dir}, not descending further")
+            return []
+
+        remote_path = "/".join((remote_dir.rstrip("/"), *rel_parts)) if rel_parts else remote_dir
+        try:
+            entries = self.list_entries(remote_path)
+        except Exception as e:
+            self.logger.debug(f"Failed to list {remote_path}: {e}")
+            return []
+
+        lines = []
+        for name, is_dir in entries:
+            entry_count[0] += 1
+            if entry_count[0] > MAX_RECURSE_ENTRIES:
+                self.logger.fail(f"Recursive listing exceeded {MAX_RECURSE_ENTRIES} entries, aborting the remainder to bound resource use")
+                return lines
+
+            entry_rel = (*rel_parts, name)
+            path = "/".join(entry_rel)
+            lines.append(f"{path}/" if is_dir else path)
+            if is_dir:
+                lines.extend(self.list_tree(remote_dir, entry_rel, depth + 1, entry_count))
+        return lines
+
+    def download_folder(self, remote_dir, dest, rel_parts=(), depth=0, entry_count=None):
+        """Recursively download remote_dir (an explicit remote path) into dest.
+
+        Mirrors list_tree's explicit-path addressing (no cwd tracking) and depth/entry
+        guards. Every path component used to build a local filesystem path is sanitized
+        with sanitize_path_component() and the resulting path is double-checked to stay
+        under dest, since remote directory/file names are attacker-controlled input from
+        the FTP server. One entry that can't be downloaded or created doesn't abort the
+        rest of the tree - it's logged and skipped.
+        """
+        if entry_count is None:
+            entry_count = [0]
+
+        max_depth = min(getattr(self.args, "max_recurse_depth", 50) or 50, MAX_RECURSE_DEPTH_CEILING)
+        if depth > max_depth:
+            self.logger.debug(f"Max recursion depth ({max_depth}) reached under {remote_dir}, not descending further")
+            return
+
+        remote_path = "/".join((remote_dir.rstrip("/"), *rel_parts)) if rel_parts else remote_dir
+        try:
+            entries = self.list_entries(remote_path)
+        except Exception as e:
+            self.logger.fail(f"Failed to list {remote_path}: {e}")
+            return
+
+        destination_path = Path(dest).resolve()
+        local_dir = Path(dest, *(sanitize_path_component(part) for part in rel_parts))
+        resolved_dir = local_dir.resolve()
+        if resolved_dir != destination_path and destination_path not in resolved_dir.parents:
+            self.logger.fail(f"Path traversal detected under {remote_path}, skipping")
+            return
+
+        if not entries and self.args.ignore_empty_folders:
+            self.logger.debug(f"Skipping empty folder {remote_path}")
             return
 
         try:
-            parent_pwd = self.conn.pwd()
-        except Exception as e:
-            self.logger.debug(f"Could not determine current directory: {e}")
-            parent_pwd = None
-
-        try:
-            entries = self.list_entries()
-        except Exception as e:
-            self.logger.debug(f"Failed to list /{'/'.join(rel_parts)}: {e}")
+            os.makedirs(local_dir, exist_ok=True)
+        except OSError as e:
+            self.logger.fail(f"Failed to create local directory {local_dir}: {e}")
             return
 
         for name, is_dir in entries:
-            if not is_safe_entry_name(name):
-                self.logger.debug(f"Skipping unsafe entry name: {name!r}")
-                continue
-
             entry_count[0] += 1
             if entry_count[0] > MAX_RECURSE_ENTRIES:
-                self.logger.fail(f"Recursive walk exceeded {MAX_RECURSE_ENTRIES} entries, aborting the remainder to bound resource use")
+                self.logger.fail(f"Recursive download exceeded {MAX_RECURSE_ENTRIES} entries, aborting the remainder to bound resource use")
                 return
 
             entry_rel = (*rel_parts, name)
+            if is_dir:
+                if self.args.recursive:
+                    self.download_folder(remote_dir, dest, entry_rel, depth + 1, entry_count)
+                continue
 
-            if not is_dir:
-                yield entry_rel, False
+            local_path = Path(local_dir, sanitize_path_component(name))
+            resolved = local_path.resolve()
+            if destination_path not in resolved.parents:
+                self.logger.fail(f"Path traversal detected in {name!r}, skipping")
                 continue
 
             try:
-                self.conn.cwd(name)
-                canonical = self.conn.pwd()
+                self.get_file(f"{remote_path}/{name}", dest_path=str(local_path), ensure_binary=False)
             except Exception as e:
-                self.logger.debug(f"Could not enter directory /{'/'.join(entry_rel)}: {e}")
+                self.logger.fail(f"Failed to download {remote_path}/{name}: {e}")
+
+    def get_folder(self):
+        for remote_dir, dest in self.args.get_folder:
+            try:
+                if self.conn.encoding == "utf-8":
+                    self.conn.sendcmd("TYPE I")
+            except Exception as e:
+                self.logger.fail(f"Failed to set binary transfer mode: {e}")
                 continue
-
-            yield entry_rel, True
-
-            if canonical in visited:
-                self.logger.debug(f"Skipping already-visited directory {canonical} (symlink loop guard)")
-            else:
-                visited.add(canonical)
-                yield from self.walk_remote_tree(entry_rel, depth + 1, visited, entry_count)
-
-            if parent_pwd is not None:
-                try:
-                    self.conn.cwd(parent_pwd)
-                except Exception as e:
-                    self.logger.fail(f"Failed to restore directory to {parent_pwd} after walking /{'/'.join(entry_rel)}: {e}, stopping recursive walk")
-                    return
-
-    def recursive_list_directory(self):
-        """Recursively list the current remote working directory, returning display lines."""
-        lines = []
-        try:
-            start_dir = self.conn.pwd()
-        except Exception:
-            start_dir = None
-
-        # Seed the visited-set with the starting directory itself, so a symlink loop
-        # that leads back to where the walk began is caught too, not just inner loops
-        initial_visited = {start_dir} if start_dir is not None else None
-        try:
-            for rel_parts, is_dir in self.walk_remote_tree(visited=initial_visited):
-                path = "/".join(rel_parts)
-                lines.append(f"{path}/" if is_dir else path)
-        finally:
-            if start_dir is not None:
-                try:
-                    self.conn.cwd(start_dir)
-                except Exception as e:
-                    self.logger.debug(f"Failed to restore starting directory {start_dir}: {e}")
-        return lines
-
-    def recursive_get_directory(self, remote_dir):
-        """Recursively download remote_dir into a local folder of the same (sanitized) name."""
-        try:
-            self.conn.cwd(remote_dir)
-        except Exception as error_message:
-            self.logger.fail(f"Failed to change directory. Response: ({error_message})")
-            return False
-
-        local_root = os.path.basename(remote_dir.rstrip("/"))
-        if not is_safe_entry_name(local_root):
-            local_root = "ftp_download"
-
-        try:
-            os.makedirs(local_root, exist_ok=True)
-        except OSError as e:
-            self.logger.fail(f"Failed to create local directory {local_root}: {e}")
-            return False
-
-        self.logger.display(f"Recursively downloading {remote_dir} to ./{local_root}")
-
-        try:
-            start_dir = self.conn.pwd()
-        except Exception:
-            start_dir = None
-
-        downloaded, failed = 0, 0
-        try:
-            # Set binary mode once up front for the whole recursive pull, rather than per file
-            if self.conn.encoding == "utf-8":
-                self.conn.sendcmd("TYPE I")
-
-            # Seed the visited-set with the starting directory itself, so a symlink loop
-            # that leads back to where the walk began is caught too, not just inner loops
-            initial_visited = {start_dir} if start_dir is not None else None
-            for rel_parts, is_dir in self.walk_remote_tree(visited=initial_visited):
-                local_path = os.path.join(local_root, *rel_parts)
-                if is_dir:
-                    try:
-                        os.makedirs(local_path, exist_ok=True)
-                    except OSError as e:
-                        failed += 1
-                        self.logger.fail(f"Failed to create local directory {local_path}: {e}")
-                    continue
-
-                remote_name = rel_parts[-1]
-                try:
-                    # One failing file shouldn't abort the rest of the recursive pull
-                    if self.get_file(remote_name, dest_path=local_path, ensure_binary=False):
-                        downloaded += 1
-                    else:
-                        failed += 1
-                except Exception as e:
-                    failed += 1
-                    self.logger.fail(f"Failed to download /{'/'.join(rel_parts)}: {e}")
-        finally:
-            if start_dir is not None:
-                try:
-                    self.conn.cwd(start_dir)
-                except Exception as e:
-                    self.logger.debug(f"Failed to restore starting directory {start_dir}: {e}")
-
-        self.logger.display(f"Recursive download complete: {downloaded} file(s) downloaded, {failed} failed")
-        return failed == 0
+            self.download_folder(remote_dir, dest)
+            self.logger.success(f"Folder '{remote_dir}' was downloaded to '{dest}'")
 
     def get_file(self, filename, dest_path=None, ensure_binary=True):
         # dest_path lets callers (e.g. the recursive downloader) choose exactly where the
