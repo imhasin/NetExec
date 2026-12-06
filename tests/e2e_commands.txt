@@ -403,3 +403,20 @@ netexec nfs TARGET_HOST -u "" -p "" --enum-shares
 netexec nfs TARGET_HOST -u "" -p "" --get-file /NFStest/test/test.txt ../test.txt
 netexec nfs TARGET_HOST -u "" -p "" --put-file ../test.txt /NFStest/test
 netexec nfs TARGET_HOST -u "" -p "" --chmod 666 /NFStest/test/test.txt
+##### SNMP
+netexec snmp TARGET_HOST
+netexec snmp TARGET_HOST -p LOGIN_PASSWORD
+netexec snmp TARGET_HOST --community public private
+netexec snmp TARGET_HOST --brute
+netexec snmp TARGET_HOST -p LOGIN_PASSWORD --system
+netexec snmp TARGET_HOST -p LOGIN_PASSWORD --enum
+netexec snmp TARGET_HOST -p LOGIN_PASSWORD --interfaces --network --processes --software --users
+netexec snmp TARGET_HOST -p LOGIN_PASSWORD --extend
+netexec snmp TARGET_HOST -p LOGIN_PASSWORD --get 1.3.6.1.2.1.1.1.0
+netexec snmp TARGET_HOST -p LOGIN_PASSWORD --walk 1.3.6.1.2.1.1
+netexec snmp TARGET_HOST -p LOGIN_PASSWORD --walk 1.3.6.1.2.1 --bulk
+netexec snmp TARGET_HOST -p LOGIN_PASSWORD --write-test
+netexec snmp TARGET_HOST -p LOGIN_PASSWORD --set 1.3.6.1.2.1.1.6.0 s "pwned"
+netexec snmp TARGET_HOST --v3-enum admin snmp_user LOGIN_USERNAME
+netexec snmp TARGET_HOST -u LOGIN_USERNAME -p LOGIN_PASSWORD --snmp-version 3 --auth-protocol SHA
+netexec snmp TARGET_HOST -u LOGIN_USERNAME -p LOGIN_PASSWORD --priv-key LOGIN_PASSWORD --auth-protocol SHA --priv-protocol AES --system
