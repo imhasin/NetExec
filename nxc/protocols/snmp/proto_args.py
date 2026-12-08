@@ -36,6 +36,6 @@ def proto_args(parser, parents):
     egroup.add_argument("--no-secret-scan", action="store_true", dest="no_secret_scan", help="Disable secret triage of enumerated values")
 
     wgroup = snmp_parser.add_argument_group("Write abuse")
-    wgroup.add_argument("--write-test", action="store_true", dest="write_test", help="Safely test write access (set sysName to a marker and restore it)")
+    wgroup.add_argument("--write-test", action="store_true", dest="write_test", help="Safely test write access (rewrites sysName with its own current value - agent state is left byte-for-byte unchanged)")
     wgroup.add_argument("--set", nargs=3, metavar=("OID", "TYPE", "VALUE"), dest="snmp_set", help="SET an OID. TYPE is one of s(tring)/i(nteger)/u(nsigned)")
     return parser
